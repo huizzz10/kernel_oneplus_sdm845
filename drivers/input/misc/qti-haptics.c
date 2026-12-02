@@ -22,7 +22,6 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
-#include <linux/qpnp/qpnp-revid.h>
 
 enum actutor_type {
 	ACT_LRA,
@@ -34,26 +33,9 @@ enum lra_res_sig_shape {
 	RES_SIG_SQUARE,
 };
 
-enum hap_auto_res_mode {
-	HAP_AUTO_RES_NONE,
-	HAP_AUTO_RES_ZXD,
-	HAP_AUTO_RES_QWD,
-	HAP_AUTO_RES_MAX_QWD,
-	HAP_AUTO_RES_ZXD_EOP,
-};
-
 enum lra_auto_res_mode {
 	AUTO_RES_MODE_ZXD,
 	AUTO_RES_MODE_QWD,
-};
-
-
-/* high Z option lines */
-enum hap_high_z {
-	HAP_LRA_HIGH_Z_NONE, /* opt0 for PM660 */
-	HAP_LRA_HIGH_Z_OPT1,
-	HAP_LRA_HIGH_Z_OPT2,
-	HAP_LRA_HIGH_Z_OPT3,
 };
 
 enum wf_src {
@@ -129,16 +111,6 @@ enum haptics_custom_effect_param {
 #define HAP_WF_SOURCE_AUDIO		(2 << HAP_WF_SOURCE_SHIFT)
 #define HAP_WF_SOURCE_PWM		(3 << HAP_WF_SOURCE_SHIFT)
 
-/* For pmi8998 */
-#define LRA_AUTO_RES_MODE_MASK		GENMASK(6, 4)
-#define LRA_AUTO_RES_MODE_SHIFT		4
-#define LRA_HIGH_Z_MASK			GENMASK(3, 2)
-#define LRA_HIGH_Z_SHIFT		2
-#define LRA_RES_CAL_MASK		GENMASK(1, 0)
-#define HAP_RES_CAL_PERIOD_MIN		4
-#define HAP_RES_CAL_PERIOD_MAX		32
-
-/* For pm660 */
 #define REG_HAP_AUTO_RES_CFG		0x4F
 #define HAP_AUTO_RES_MODE_BIT		BIT(7)
 #define HAP_AUTO_RES_MODE_SHIFT		7
@@ -221,7 +193,7 @@ struct qti_hap_play_info {
 struct qti_hap_config {
 	enum actutor_type	act_type;
 	enum lra_res_sig_shape	lra_shape;
-	u8			lra_auto_res_mode;
+	enum lra_auto_res_mode	lra_auto_res_mode;
 	u16			vmax_mv;
 	u16			play_rate_us;
 	bool			lra_allow_variable_play_rate;
@@ -231,7 +203,6 @@ struct qti_hap_chip {
 	struct platform_device		*pdev;
 	struct device			*dev;
 	struct regmap			*regmap;
-	struct pmic_revid_data	*revid;
 	struct input_dev		*input_dev;
 	struct qti_hap_config		config;
 	struct qti_hap_play_info	play;
@@ -881,8 +852,6 @@ static int qti_haptics_upload_effect(struct input_dev *dev,
 	if (hrtimer_active(&chip->hap_disable_timer)) {
 		rem = hrtimer_get_remaining(&chip->hap_disable_timer);
 		time_us = ktime_to_us(rem);
-		if (time_us <= 0)
-			time_us = 100;
 		dev_dbg(chip->dev, "waiting for playing clear sequence: %lld us\n",
 				time_us);
 		usleep_range(time_us, time_us + 100);
@@ -1155,17 +1124,10 @@ static int qti_haptics_hw_init(struct qti_hap_chip *chip)
 		return rc;
 	}
 
-	if (chip->revid->pmic_subtype == PM660_SUBTYPE) {
-		addr = REG_HAP_AUTO_RES_CFG;
-		mask = HAP_AUTO_RES_MODE_BIT | HAP_CAL_EOP_EN_BIT | HAP_CAL_PERIOD_MASK;
-		val = config->lra_auto_res_mode << HAP_AUTO_RES_MODE_SHIFT;
-		val |= HAP_CAL_EOP_EN_BIT | HAP_CAL_OPT3_EVERY_8_PERIOD;
-	} else {
-		addr = REG_HAP_AUTO_RES_CFG;
-		mask = LRA_AUTO_RES_MODE_MASK | LRA_HIGH_Z_MASK | LRA_RES_CAL_MASK;
-		val |= (config->lra_auto_res_mode << LRA_AUTO_RES_MODE_SHIFT);
-		val |= (HAP_LRA_HIGH_Z_OPT3 << LRA_HIGH_Z_SHIFT);
-	}
+	addr = REG_HAP_AUTO_RES_CFG;
+	mask = HAP_AUTO_RES_MODE_BIT | HAP_CAL_EOP_EN_BIT | HAP_CAL_PERIOD_MASK;
+	val = config->lra_auto_res_mode << HAP_AUTO_RES_MODE_SHIFT;
+	val |= HAP_CAL_EOP_EN_BIT | HAP_CAL_OPT3_EVERY_8_PERIOD;
 	rc = qti_haptics_masked_write(chip, addr, mask, val);
 	if (rc < 0) {
 		dev_err(chip->dev, "set AUTO_RES_CFG failed, rc=%d\n", rc);
@@ -1430,33 +1392,14 @@ static int qti_haptics_lra_parse_dt(struct qti_hap_chip *chip)
 	rc = of_property_read_string(node, "qcom,lra-auto-resonance-mode",
 					&str);
 	if (!rc) {
-		if (chip->revid->pmic_subtype == PM660_SUBTYPE) {
-			config->lra_auto_res_mode =
-					AUTO_RES_MODE_QWD;
-			if (strcmp(str, "zxd") == 0)
-				config->lra_auto_res_mode =
-						AUTO_RES_MODE_ZXD;
-			else if (strcmp(str, "qwd") == 0)
-				config->lra_auto_res_mode =
-						AUTO_RES_MODE_QWD;
+		if (strcmp(str, "zxd") == 0) {
+			config->lra_auto_res_mode = AUTO_RES_MODE_ZXD;
+		} else if (strcmp(str, "qwd") == 0) {
+			config->lra_auto_res_mode = AUTO_RES_MODE_QWD;
 		} else {
-			config->lra_auto_res_mode =
-					HAP_AUTO_RES_ZXD_EOP;
-			if (strcmp(str, "none") == 0)
-				config->lra_auto_res_mode =
-					HAP_AUTO_RES_NONE;
-			else if (strcmp(str, "zxd") == 0)
-				config->lra_auto_res_mode =
-					HAP_AUTO_RES_ZXD;
-			else if (strcmp(str, "qwd") == 0)
-				config->lra_auto_res_mode =
-					HAP_AUTO_RES_QWD;
-			else if (strcmp(str, "max-qwd") == 0)
-				config->lra_auto_res_mode =
-					HAP_AUTO_RES_MAX_QWD;
-			else
-				config->lra_auto_res_mode =
-					HAP_AUTO_RES_ZXD_EOP;
+			dev_err(chip->dev, "Invalid auto resonance mode: %s\n",
+					str);
+			return -EINVAL;
 		}
 	}
 
@@ -1467,7 +1410,6 @@ static int qti_haptics_parse_dt(struct qti_hap_chip *chip)
 {
 	struct qti_hap_config *config = &chip->config;
 	const struct device_node *node = chip->dev->of_node;
-	struct device_node *revid_node;
 	const char *str;
 	int rc = 0, tmp;
 
@@ -1477,25 +1419,6 @@ static int qti_haptics_parse_dt(struct qti_hap_chip *chip)
 		return rc;
 	}
 	chip->reg_base = (u16)tmp;
-
-	revid_node = of_parse_phandle(node, "qcom,pmic-revid", 0);
-	if (!revid_node) {
-		pr_err("Missing qcom,pmic-revid property\n");
-		return -EINVAL;
-	}
-
-	chip->revid = get_revid_data(revid_node);
-	of_node_put(revid_node);
-	if (IS_ERR_OR_NULL(chip->revid)) {
-		pr_err("Unable to get pmic_revid rc=%ld\n",
-			PTR_ERR(chip->revid));
-		/*
-		 * the revid peripheral must be registered, any failure
-		 * here only indicates that the rev-id module has not
-		 * probed yet.
-		 */
-		return -EPROBE_DEFER;
-	}
 
 	chip->sc_irq = platform_get_irq_byname(chip->pdev, "hap-sc-irq");
 	if (chip->sc_irq < 0) {
